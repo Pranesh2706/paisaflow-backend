@@ -129,7 +129,7 @@ async function readWithAI(file, categoriesField) {
       mimeType: /png/i.test(file.mimetype) ? "image/png" : "image/jpeg",
     },
     maxTokens: 1200,
-    timeoutMs: 25000,
+    timeoutMs: 18000,
   });
   const d = parseJSON(reply);
   if (d.isBill === false) return { notABill: true };
@@ -177,12 +177,10 @@ module.exports = function scanRoutes(options = {}) {
       try {
         const bill = await readWithAI(req.file, req.body?.categories);
         if (bill.notABill) {
-          return res
-            .status(422)
-            .json({
-              message:
-                "This doesn't look like a bill or receipt. Try another photo.",
-            });
+          return res.status(422).json({
+            message:
+              "This doesn't look like a bill or receipt. Try another photo.",
+          });
         }
         return res.json({ ...bill, source: "ai", ms: Date.now() - started });
       } catch (err) {
@@ -200,12 +198,10 @@ module.exports = function scanRoutes(options = {}) {
     }
 
     if (!OCR_ON) {
-      return res
-        .status(503)
-        .json({
-          message:
-            "Bill scanning needs PaisaFlow AI. Please enter this bill manually.",
-        });
+      return res.status(503).json({
+        message:
+          "Bill scanning needs PaisaFlow AI. Please enter this bill manually.",
+      });
     }
 
     // OCR fallback. Errors are caught here so the app never waits forever.
@@ -214,20 +210,16 @@ module.exports = function scanRoutes(options = {}) {
       text = await recognize(req.file.buffer);
     } catch (err) {
       console.error("OCR failed:", err.message);
-      return res
-        .status(500)
-        .json({
-          message:
-            "Couldn't scan this bill. Please try again or enter it manually.",
-        });
+      return res.status(500).json({
+        message:
+          "Couldn't scan this bill. Please try again or enter it manually.",
+      });
     }
     if (!text.trim()) {
-      return res
-        .status(422)
-        .json({
-          message:
-            "Couldn't read any text. Try a clearer, well-lit photo of the bill.",
-        });
+      return res.status(422).json({
+        message:
+          "Couldn't read any text. Try a clearer, well-lit photo of the bill.",
+      });
     }
     const result = parseBill(text);
     res.json({ ...result, items: [], source: "ocr", ms: Date.now() - started });
@@ -246,12 +238,10 @@ module.exports = function scanRoutes(options = {}) {
     if (err.status === 400)
       return res.status(400).json({ message: err.message });
     console.error("Bill scan error:", err);
-    res
-      .status(500)
-      .json({
-        message:
-          "Couldn't scan this bill. Please try again or enter it manually.",
-      });
+    res.status(500).json({
+      message:
+        "Couldn't scan this bill. Please try again or enter it manually.",
+    });
   });
 
   return router;

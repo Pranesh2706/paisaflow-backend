@@ -3,11 +3,13 @@
 // .env settings:
 //   GEMINI_API_KEY=...                (free key from https://aistudio.google.com/apikey)
 //   GEMINI_MODEL=gemini-3.6-flash     (optional; any Flash model on the free tier)
+//   GEMINI_FALLBACK_MODEL=gemini-3.5-flash-lite  (optional; used when the main model is busy)
 //
-// It tries the generateContent endpoint first, then the newer Interactions API.
-// If one is slow or fails, it moves on to the other, so a single slow endpoint
-// can't hang the app. Every attempt is logged (endpoint, status, time) so
-// problems show up in the server logs.
+// Order of attempts:
+//   1) main model      (generateContent)
+//   2) backup model    (generateContent)  if the main one is busy, slow, rate-limited or down
+//   3) main model      (Interactions API) as a last try
+// Every attempt is logged (model, endpoint, status, time) so problems show up in the server logs.
 
 const BASE = (
   process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com"
@@ -22,8 +24,11 @@ class AIError extends Error {
 }
 
 const isEnabled = () => Boolean(process.env.GEMINI_API_KEY);
+const DEFAULT_FALLBACK = "gemini-3.5-flash-lite";
 const model = () => process.env.GEMINI_MODEL || DEFAULT_MODEL;
-const isGemini3 = () => /^gemini-3/.test(model());
+const fallbackModel = () =>
+  process.env.GEMINI_FALLBACK_MODEL || DEFAULT_FALLBACK;
+const isGemini3 = (m) => /^gemini-3/.test(m);
 
 // One HTTP call. Never throws for a slow or failed call: returns { status: 0, error }
 // so the caller can try the other endpoint.
@@ -120,9 +125,9 @@ function friendlyError(status, data, timedOut) {
   );
 }
 
-// Errors the other endpoint won't fix (bad key, no access, quota).
+// Errors that no other model or endpoint will fix (bad key, no access).
 const isFinal = (status, data) =>
-  [401, 403, 429].includes(status) ||
+  [401, 403].includes(status) ||
   (status === 400 && /api key/i.test(data?.error?.message || ""));
 
 /*
@@ -130,7 +135,7 @@ const isFinal = (status, data) =>
     system    – instructions for the model
     turns     – [{ role: "user" | "model", text }]  (last one must be "user")
     image     – optional { data: base64, mimeType } attached to the last user turn
-    timeoutMs – time allowed for EACH endpoint attempt
+    timeoutMs – time allowed for EACH attempt (up to 3 attempts)
   Returns the model's reply text.
 */
 async function ask({
@@ -138,7 +143,7 @@ async function ask({
   turns,
   image,
   maxTokens = 1024,
-  timeoutMs = 25000,
+  timeoutMs = 18000,
 }) {
   if (!isEnabled())
     throw new AIError(
@@ -147,7 +152,6 @@ async function ask({
     );
   const last = turns.length - 1;
 
-  // 1) generateContent
   const contents = turns.map((t, i) => ({
     role: t.role === "model" ? "model" : "user",
     parts: [
@@ -157,28 +161,36 @@ async function ask({
       { text: t.text },
     ],
   }));
-  const first = await post(
-    "generateContent",
-    `${BASE}/v1beta/models/${encodeURIComponent(model())}:generateContent`,
-    {
-      system_instruction: { parts: [{ text: system }] },
-      contents,
-      generationConfig: {
-        maxOutputTokens: maxTokens,
-        // Less "thinking" = much faster answers on Gemini 3 models.
-        ...(isGemini3() ? { thinkingConfig: { thinkingLevel: "low" } } : {}),
+  const generate = (m) =>
+    post(
+      `${m} generateContent`,
+      `${BASE}/v1beta/models/${encodeURIComponent(m)}:generateContent`,
+      {
+        system_instruction: { parts: [{ text: system }] },
+        contents,
+        generationConfig: {
+          maxOutputTokens: maxTokens,
+          // Less "thinking" = much faster answers on Gemini 3 models.
+          ...(isGemini3(m) ? { thinkingConfig: { thinkingLevel: "low" } } : {}),
+        },
       },
-    },
-    timeoutMs,
-  );
-  if (first.status >= 200 && first.status < 300) {
-    const text = textFrom(first.data);
-    if (text) return text;
-  }
-  if (isFinal(first.status, first.data))
-    throw friendlyError(first.status, first.data);
+      timeoutMs,
+    );
 
-  // 2) Interactions API
+  // 1) main model, then 2) backup model
+  const models = [...new Set([model(), fallbackModel()])];
+  let first = null;
+  for (const m of models) {
+    const r = await generate(m);
+    if (r.status >= 200 && r.status < 300) {
+      const text = textFrom(r.data);
+      if (text) return text;
+    }
+    if (isFinal(r.status, r.data)) throw friendlyError(r.status, r.data);
+    first = first || r;
+  }
+
+  // 3) Interactions API with the main model
   const input = turns.map((t, i) => ({
     type: t.role === "model" ? "model_output" : "user_input",
     content: [
@@ -189,7 +201,7 @@ async function ask({
     ],
   }));
   const second = await post(
-    "interactions",
+    `${model()} interactions`,
     `${BASE}/v1beta/interactions`,
     {
       model: model(),
@@ -210,7 +222,13 @@ async function ask({
       502,
     );
   }
-  // Report the more useful of the two failures.
+  // Busy / overloaded everywhere: say so in plain words.
+  if ([first.status, second.status].some((s) => s === 503)) {
+    throw new AIError(
+      "PaisaFlow AI is very busy right now. Please try again in a minute.",
+      503,
+    );
+  }
   if (second.status === 0 && first.status !== 0)
     throw friendlyError(first.status, first.data);
   throw friendlyError(
