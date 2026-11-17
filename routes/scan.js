@@ -26,6 +26,12 @@ try {
   engData = null; // falls back to downloading it once from the internet
 }
 
+// OCR uses a lot of memory. On small servers (Render free = 512 MB) it can crash
+// the whole server, so it's off there unless ENABLE_OCR=true is set.
+const OCR_ON = process.env.ENABLE_OCR
+  ? process.env.ENABLE_OCR === "true"
+  : !process.env.RENDER;
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 8 * 1024 * 1024 }, // 8 MB
@@ -123,6 +129,7 @@ async function readWithAI(file, categoriesField) {
       mimeType: /png/i.test(file.mimetype) ? "image/png" : "image/jpeg",
     },
     maxTokens: 1200,
+    timeoutMs: 25000,
   });
   const d = parseJSON(reply);
   if (d.isBill === false) return { notABill: true };
@@ -179,8 +186,26 @@ module.exports = function scanRoutes(options = {}) {
         }
         return res.json({ ...bill, source: "ai", ms: Date.now() - started });
       } catch (err) {
-        console.warn("AI bill reading failed, using OCR instead:", err.message);
+        console.warn("AI bill reading failed:", err.message);
+        if (!OCR_ON) {
+          return res.status(err.status === 429 ? 429 : 503).json({
+            message:
+              err.status === 429
+                ? "Free AI limit reached for now. Please try again in a minute, or enter the bill manually."
+                : "Couldn't read this bill right now. Please try again, or enter it manually.",
+          });
+        }
+        console.warn("Using OCR instead.");
       }
+    }
+
+    if (!OCR_ON) {
+      return res
+        .status(503)
+        .json({
+          message:
+            "Bill scanning needs PaisaFlow AI. Please enter this bill manually.",
+        });
     }
 
     // OCR fallback. Errors are caught here so the app never waits forever.
@@ -209,7 +234,7 @@ module.exports = function scanRoutes(options = {}) {
   });
 
   // Warm up the OCR scanner in the background (only needed when AI is off).
-  if (options.warmUp !== false && !isEnabled())
+  if (OCR_ON && options.warmUp !== false && !isEnabled())
     setTimeout(() => getWorker().catch(() => {}), 2000);
 
   // eslint-disable-next-line no-unused-vars

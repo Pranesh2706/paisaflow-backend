@@ -1,14 +1,17 @@
 // Small Google Gemini client (no extra packages: uses Node's built-in fetch).
 //
 // .env settings:
-//   GEMINI_API_KEY=AIza...            (free key from https://aistudio.google.com/apikey)
+//   GEMINI_API_KEY=...                (free key from https://aistudio.google.com/apikey)
 //   GEMINI_MODEL=gemini-3.6-flash     (optional; any Flash model on the free tier)
 //
-// It uses the Interactions API (Google's recommended API). If that endpoint
-// isn't available it falls back to the older generateContent endpoint, so it
-// keeps working while Google moves between API versions.
+// It tries the generateContent endpoint first, then the newer Interactions API.
+// If one is slow or fails, it moves on to the other, so a single slow endpoint
+// can't hang the app. Every attempt is logged (endpoint, status, time) so
+// problems show up in the server logs.
 
-const BASE = (process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/$/, "");
+const BASE = (
+  process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com"
+).replace(/\/$/, "");
 const DEFAULT_MODEL = "gemini-3.6-flash";
 
 class AIError extends Error {
@@ -20,22 +23,39 @@ class AIError extends Error {
 
 const isEnabled = () => Boolean(process.env.GEMINI_API_KEY);
 const model = () => process.env.GEMINI_MODEL || DEFAULT_MODEL;
+const isGemini3 = () => /^gemini-3/.test(model());
 
-async function post(url, body, timeoutMs) {
+// One HTTP call. Never throws for a slow or failed call: returns { status: 0, error }
+// so the caller can try the other endpoint.
+async function post(label, url, body, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const started = Date.now();
   try {
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY },
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": process.env.GEMINI_API_KEY,
+      },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
     const data = await res.json().catch(() => ({}));
+    const ms = Date.now() - started;
+    if (res.ok) console.log(`[gemini] ${label} ${res.status} in ${ms}ms`);
+    else
+      console.warn(
+        `[gemini] ${label} ${res.status} in ${ms}ms: ${data?.error?.message || "no message"}`,
+      );
     return { status: res.status, data };
   } catch (err) {
-    if (err.name === "AbortError") throw new AIError("The AI took too long to answer. Please try again.", 504);
-    throw new AIError("Couldn't reach Google Gemini. Check the server's internet connection.", 502);
+    const ms = Date.now() - started;
+    const timedOut = err.name === "AbortError";
+    console.warn(
+      `[gemini] ${label} ${timedOut ? "timed out" : "failed"} after ${ms}ms${timedOut ? "" : `: ${err.message}`}`,
+    );
+    return { status: 0, timedOut, data: {} };
   } finally {
     clearTimeout(timer);
   }
@@ -46,87 +66,158 @@ function textFrom(data) {
   if (typeof data.output_text === "string") return data.output_text;
   const pieces = [];
   // Interactions API (v1beta): outputs: [{ type: "text", text }]
-  for (const o of data.outputs || []) if (o.type === "text" && o.text) pieces.push(o.text);
+  for (const o of data.outputs || [])
+    if (o.type === "text" && o.text) pieces.push(o.text);
   // Interactions API (v1): steps: [{ type: "model_output", content: [{ type: "text", text }] }]
   for (const s of data.steps || []) {
     if (s.type !== "model_output") continue;
-    for (const c of s.content || []) if (c.type === "text" && c.text) pieces.push(c.text);
+    for (const c of s.content || [])
+      if (c.type === "text" && c.text) pieces.push(c.text);
   }
   // generateContent: candidates[0].content.parts[].text
-  for (const p of data.candidates?.[0]?.content?.parts || []) if (p.text && !p.thought) pieces.push(p.text);
+  for (const p of data.candidates?.[0]?.content?.parts || [])
+    if (p.text && !p.thought) pieces.push(p.text);
   return pieces.join("").trim();
 }
 
-function friendlyError(status, data) {
+function friendlyError(status, data, timedOut) {
+  if (timedOut)
+    return new AIError(
+      "The AI took too long to answer. Please try again.",
+      504,
+    );
+  if (status === 0)
+    return new AIError(
+      "Couldn't reach Google Gemini. Check the server's internet connection.",
+      502,
+    );
   const msg = data?.error?.message || "";
-  if (status === 400 && /api key/i.test(msg)) return new AIError("The Gemini API key is not valid. Check GEMINI_API_KEY in backend/.env.", 500);
-  if (status === 403) return new AIError("This Gemini API key isn't allowed to use the model. Check the key in Google AI Studio.", 500);
-  if (status === 404) return new AIError(`Gemini model "${model()}" was not found. Set GEMINI_MODEL in backend/.env to a current Flash model.`, 500);
-  if (status === 429) return new AIError("Free AI limit reached for now. Please try again in a minute (or tomorrow).", 429);
-  return new AIError(msg ? `Gemini error: ${msg}` : "The AI service had a problem. Please try again.", 502);
+  if (status === 400 && /api key/i.test(msg))
+    return new AIError(
+      "The Gemini API key is not valid. Check GEMINI_API_KEY.",
+      500,
+    );
+  if (status === 403)
+    return new AIError(
+      "This Gemini API key isn't allowed to use the model. Check the key in Google AI Studio.",
+      500,
+    );
+  if (status === 404)
+    return new AIError(
+      `Gemini model "${model()}" was not found. Set GEMINI_MODEL to a current Flash model.`,
+      500,
+    );
+  if (status === 429)
+    return new AIError(
+      "Free AI limit reached for now. Please try again in a minute (or tomorrow).",
+      429,
+    );
+  return new AIError(
+    msg
+      ? `Gemini error: ${msg}`
+      : "The AI service had a problem. Please try again.",
+    502,
+  );
 }
 
+// Errors the other endpoint won't fix (bad key, no access, quota).
+const isFinal = (status, data) =>
+  [401, 403, 429].includes(status) ||
+  (status === 400 && /api key/i.test(data?.error?.message || ""));
+
 /*
-  ask({ system, turns, image, maxTokens })
-    system – instructions for the model
-    turns  – [{ role: "user" | "model", text }]  (last one must be "user")
-    image  – optional { data: base64, mimeType } attached to the last user turn
+  ask({ system, turns, image, maxTokens, timeoutMs })
+    system    – instructions for the model
+    turns     – [{ role: "user" | "model", text }]  (last one must be "user")
+    image     – optional { data: base64, mimeType } attached to the last user turn
+    timeoutMs – time allowed for EACH endpoint attempt
   Returns the model's reply text.
 */
-async function ask({ system, turns, image, maxTokens = 1024, timeoutMs = 45000 }) {
-  if (!isEnabled()) throw new AIError("AI is not set up yet. Add GEMINI_API_KEY to backend/.env and restart the server.", 503);
-
-  // 1) Interactions API
+async function ask({
+  system,
+  turns,
+  image,
+  maxTokens = 1024,
+  timeoutMs = 25000,
+}) {
+  if (!isEnabled())
+    throw new AIError(
+      "AI is not set up yet. Add GEMINI_API_KEY and restart the server.",
+      503,
+    );
   const last = turns.length - 1;
+
+  // 1) generateContent
+  const contents = turns.map((t, i) => ({
+    role: t.role === "model" ? "model" : "user",
+    parts: [
+      ...(i === last && image
+        ? [{ inline_data: { mime_type: image.mimeType, data: image.data } }]
+        : []),
+      { text: t.text },
+    ],
+  }));
+  const first = await post(
+    "generateContent",
+    `${BASE}/v1beta/models/${encodeURIComponent(model())}:generateContent`,
+    {
+      system_instruction: { parts: [{ text: system }] },
+      contents,
+      generationConfig: {
+        maxOutputTokens: maxTokens,
+        // Less "thinking" = much faster answers on Gemini 3 models.
+        ...(isGemini3() ? { thinkingConfig: { thinkingLevel: "low" } } : {}),
+      },
+    },
+    timeoutMs,
+  );
+  if (first.status >= 200 && first.status < 300) {
+    const text = textFrom(first.data);
+    if (text) return text;
+  }
+  if (isFinal(first.status, first.data))
+    throw friendlyError(first.status, first.data);
+
+  // 2) Interactions API
   const input = turns.map((t, i) => ({
     type: t.role === "model" ? "model_output" : "user_input",
     content: [
-      ...(i === last && image ? [{ type: "image", data: image.data, mime_type: image.mimeType }] : []),
+      ...(i === last && image
+        ? [{ type: "image", data: image.data, mime_type: image.mimeType }]
+        : []),
       { type: "text", text: t.text },
     ],
   }));
-  let { status, data } = await post(
+  const second = await post(
+    "interactions",
     `${BASE}/v1beta/interactions`,
     {
       model: model(),
       system_instruction: system,
       input,
-      generation_config: { max_output_tokens: maxTokens, thinking_level: "low" },
+      generation_config: {
+        max_output_tokens: maxTokens,
+        thinking_level: "low",
+      },
     },
-    timeoutMs
+    timeoutMs,
   );
-  if (status >= 200 && status < 300) {
-    const text = textFrom(data);
+  if (second.status >= 200 && second.status < 300) {
+    const text = textFrom(second.data);
     if (text) return text;
+    throw new AIError(
+      "The AI returned an empty answer. Please try again.",
+      502,
+    );
   }
-  // Errors that a different endpoint won't fix.
-  if ([401, 403, 429].includes(status) || (status === 400 && /api key/i.test(data?.error?.message || ""))) {
-    throw friendlyError(status, data);
-  }
-
-  // 2) Fallback: generateContent
-  const contents = turns.map((t, i) => ({
-    role: t.role === "model" ? "model" : "user",
-    parts: [
-      ...(i === last && image ? [{ inline_data: { mime_type: image.mimeType, data: image.data } }] : []),
-      { text: t.text },
-    ],
-  }));
-  ({ status, data } = await post(
-    `${BASE}/v1beta/models/${encodeURIComponent(model())}:generateContent`,
-    {
-      system_instruction: { parts: [{ text: system }] },
-      contents,
-      generationConfig: { maxOutputTokens: maxTokens },
-    },
-    timeoutMs
-  ));
-  if (status >= 200 && status < 300) {
-    const text = textFrom(data);
-    if (text) return text;
-    throw new AIError("The AI returned an empty answer. Please try again.", 502);
-  }
-  throw friendlyError(status, data);
+  // Report the more useful of the two failures.
+  if (second.status === 0 && first.status !== 0)
+    throw friendlyError(first.status, first.data);
+  throw friendlyError(
+    second.status,
+    second.data,
+    second.timedOut && first.timedOut,
+  );
 }
 
 // Finds and parses the first JSON object/array in the model's reply.
