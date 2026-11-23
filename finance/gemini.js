@@ -8,7 +8,8 @@
 // Order of attempts:
 //   1) main model      (generateContent)
 //   2) backup model    (generateContent)  if the main one is busy, slow, rate-limited or down
-//   3) main model      (Interactions API) as a last try
+//   3) the model that said "busy", once more after 1.5s (busy spikes are short)
+//   4) main model      (Interactions API) as a last try, if there's time left
 // All attempts together never take longer than `deadlineMs`, so the app never
 // waits forever. Every attempt is logged (model, endpoint, status, time,
 // finish reason) so problems show up in the server logs.
@@ -19,6 +20,7 @@ const BASE = (
 const DEFAULT_MODEL = "gemini-3.6-flash";
 const DEFAULT_FALLBACK = "gemini-3.5-flash-lite";
 const MIN_ATTEMPT_MS = 4000; // don't start an attempt with less time than this
+const RETRY_WAIT_MS = 1500; // pause before retrying a model that said "busy"
 
 class AIError extends Error {
   constructor(message, status = 502) {
@@ -116,7 +118,7 @@ function friendlyError(status, data, timedOut) {
       502,
     );
   const msg = data?.error?.message || "";
-  if (status === 400 && /api key/i.test(msg))
+  if (status === 401 || (status === 400 && /api key/i.test(msg)))
     return new AIError(
       "The Gemini API key is not valid. Check GEMINI_API_KEY.",
       500,
@@ -212,17 +214,32 @@ async function ask({
   // 1) main model, then 2) backup model
   const models = [...new Set([model(), fallbackModel()])];
   let first = null;
-  for (const m of models) {
-    if (timeLeft() < MIN_ATTEMPT_MS) break;
+  let busyModel = null; // a model that said "busy" (503/429) quickly: worth one retry
+  const tryModel = async (m) => {
     const r = await generate(m);
     if (r.status >= 200 && r.status < 300) {
       const bad = unusableReason(r.data);
       const text = textFrom(r.data);
-      if (text && !bad) return text;
+      if (text && !bad) return { text };
       console.warn(`[gemini] ${m} unusable reply: ${bad || "empty answer"}`);
     }
     if (isFinal(r.status, r.data)) throw friendlyError(r.status, r.data);
+    if ([503, 429].includes(r.status) && !busyModel) busyModel = m;
     first = first || r;
+    return {};
+  };
+  for (const m of models) {
+    if (timeLeft() < MIN_ATTEMPT_MS) break;
+    const { text } = await tryModel(m);
+    if (text) return text;
+  }
+
+  // Busy spikes on the free tier usually pass within seconds: retry once.
+  if (busyModel && timeLeft() >= MIN_ATTEMPT_MS + RETRY_WAIT_MS) {
+    await new Promise((r) => setTimeout(r, RETRY_WAIT_MS));
+    console.log(`[gemini] retrying ${busyModel} (it was busy)`);
+    const { text } = await tryModel(busyModel);
+    if (text) return text;
   }
 
   // 3) Interactions API with the main model (only if there's time left)

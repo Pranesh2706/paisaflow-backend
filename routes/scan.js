@@ -178,8 +178,9 @@ async function readWithAI(file, categoriesField) {
     },
     json: true, // pure JSON reply, no ``` fences or extra words
     maxTokens: 4096, // room for 15 items (1200 could cut the JSON in half)
-    timeoutMs: 20000, // per attempt
-    deadlineMs: 40000, // all attempts together
+    // If the AI is slow we'd rather fall back to OCR than keep the user waiting.
+    timeoutMs: Number(process.env.SCAN_AI_TIMEOUT_MS) || 12000, // per attempt
+    deadlineMs: Number(process.env.SCAN_AI_DEADLINE_MS) || 25000, // all attempts together
   });
 
   let d = parseJSON(reply);
