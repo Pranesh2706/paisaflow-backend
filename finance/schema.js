@@ -45,6 +45,8 @@ async function inspectUsers(pool) {
 }
 
 async function ensureSchema(pool) {
+  // Fresh database (e.g. new Railway Postgres): create users/transactions first.
+  await require("../config/initDb").ensureCoreTables(pool);
   const info = await inspectUsers(pool);
   const uid = `user_id ${info.idType} NOT NULL REFERENCES users(id) ON DELETE CASCADE`;
 

@@ -8,41 +8,71 @@ const financeRoutes = require("./routes/finance");
 const scanRoutes = require("./routes/scan");
 const aiRoutes = require("./routes/ai");
 
+const isProd = process.env.NODE_ENV === "production";
+
 if (!process.env.JWT_SECRET) {
-  console.error(
-    "JWT_SECRET is missing in .env. Add it and restart the server.",
-  );
+  console.error("JWT_SECRET is missing. Add it to .env (or Railway Variables) and restart.");
+  process.exit(1);
+}
+if (isProd && !process.env.DATABASE_URL && !process.env.DB_HOST) {
+  console.error("No database configured. Set DATABASE_URL (Railway: reference your Postgres service).");
   process.exit(1);
 }
 
 const app = express();
+// Railway/Render sit behind a proxy: needed for correct req.ip / https detection.
+app.set("trust proxy", 1);
+app.disable("x-powered-by");
 
-// Temporary: prints every request so we can see if the phone reaches the server
-app.use((req, res, next) => {
-  console.log(new Date().toLocaleTimeString(), req.method, req.url);
-  next();
-});
+// Request log while developing (phone reaching the server?). Quiet in production.
+if (!isProd || process.env.LOG_REQUESTS === "true") {
+  app.use((req, res, next) => {
+    console.log(new Date().toLocaleTimeString(), req.method, req.url);
+    next();
+  });
+}
 
-// Frontend addresses allowed to call this API (comma-separated in .env).
-// 5173 = npm run dev, 4173 = npm run preview (used to test offline mode).
+// Frontend addresses allowed to call this API (comma-separated CLIENT_URL).
+// 5173 = npm run dev, 4173 = npm run preview. A "*" works as a wildcard, e.g.
+//   CLIENT_URL=https://paisaflow.vercel.app,https://paisaflow-*.vercel.app
 // The mobile app sends no browser "origin", so it is always allowed.
 const allowedOrigins = (
   process.env.CLIENT_URL || "http://localhost:5173,http://localhost:4173"
 )
   .split(",")
-  .map((o) => o.trim());
+  .map((o) => o.trim().replace(/\/+$/, ""))
+  .filter(Boolean)
+  .map((o) =>
+    o.includes("*")
+      ? new RegExp("^" + o.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^.]*") + "$")
+      : o,
+  );
 app.use(cors({ origin: allowedOrigins }));
 app.use(express.json({ limit: "100kb" }));
 
-// Quick check: is the server up and can it reach PostgreSQL?
+app.get("/", (req, res) => res.json({ name: "PaisaFlow API", health: "/api/health" }));
+
+// Health check (Railway uses this before switching traffic to a new deploy).
+// 200 = server up and PostgreSQL reachable; 503 = DB down.
 app.get("/api/health", async (req, res) => {
+  const started = Date.now();
   try {
     await pool.query("SELECT 1");
-    res.json({ status: "ok", db: "connected" });
+    res.json({
+      status: "ok",
+      db: "connected",
+      dbLatencyMs: Date.now() - started,
+      uptimeSec: Math.round(process.uptime()),
+      ai: Boolean(process.env.GEMINI_API_KEY),
+      env: process.env.NODE_ENV || "development",
+    });
   } catch (err) {
-    res
-      .status(500)
-      .json({ status: "error", db: "disconnected", message: err.message });
+    res.status(503).json({
+      status: "error",
+      db: "disconnected",
+      // Don't leak connection details in production.
+      message: isProd ? "Database unreachable" : err.message,
+    });
   }
 });
 
@@ -68,9 +98,9 @@ app.use((err, req, res, next) => {
   res.status(500).json({ message: "Something went wrong on the server" });
 });
 
-const PORT = process.env.PORT || 5000;
-// "0.0.0.0" lets your phone (on the same Wi-Fi) reach this server.
-app.listen(PORT, "0.0.0.0", async () => {
+const PORT = Number(process.env.PORT) || 5000;
+// "0.0.0.0" lets your phone (same Wi-Fi) and Railway's router reach this server.
+const server = app.listen(PORT, "0.0.0.0", async () => {
   console.log(`PaisaFlow API running on http://localhost:${PORT}`);
   console.log(
     process.env.GEMINI_API_KEY
@@ -84,3 +114,14 @@ app.listen(PORT, "0.0.0.0", async () => {
     console.error("Could not connect to PostgreSQL:", err.message);
   }
 });
+
+// Railway sends SIGTERM on every redeploy: finish open requests, close the DB pool.
+function shutdown(signal) {
+  console.log(`${signal} received, shutting down...`);
+  server.close(() => {
+    pool.end().finally(() => process.exit(0));
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
