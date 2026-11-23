@@ -9,12 +9,16 @@
 //   1) main model      (generateContent)
 //   2) backup model    (generateContent)  if the main one is busy, slow, rate-limited or down
 //   3) main model      (Interactions API) as a last try
-// Every attempt is logged (model, endpoint, status, time) so problems show up in the server logs.
+// All attempts together never take longer than `deadlineMs`, so the app never
+// waits forever. Every attempt is logged (model, endpoint, status, time,
+// finish reason) so problems show up in the server logs.
 
 const BASE = (
   process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com"
 ).replace(/\/$/, "");
 const DEFAULT_MODEL = "gemini-3.6-flash";
+const DEFAULT_FALLBACK = "gemini-3.5-flash-lite";
+const MIN_ATTEMPT_MS = 4000; // don't start an attempt with less time than this
 
 class AIError extends Error {
   constructor(message, status = 502) {
@@ -24,7 +28,6 @@ class AIError extends Error {
 }
 
 const isEnabled = () => Boolean(process.env.GEMINI_API_KEY);
-const DEFAULT_FALLBACK = "gemini-3.5-flash-lite";
 const model = () => process.env.GEMINI_MODEL || DEFAULT_MODEL;
 const fallbackModel = () =>
   process.env.GEMINI_FALLBACK_MODEL || DEFAULT_FALLBACK;
@@ -48,11 +51,16 @@ async function post(label, url, body, timeoutMs) {
     });
     const data = await res.json().catch(() => ({}));
     const ms = Date.now() - started;
-    if (res.ok) console.log(`[gemini] ${label} ${res.status} in ${ms}ms`);
-    else
+    if (res.ok) {
+      const finish = data?.candidates?.[0]?.finishReason;
+      console.log(
+        `[gemini] ${label} ${res.status} in ${ms}ms${finish ? ` (${finish})` : ""}`,
+      );
+    } else {
       console.warn(
         `[gemini] ${label} ${res.status} in ${ms}ms: ${data?.error?.message || "no message"}`,
       );
+    }
     return { status: res.status, data };
   } catch (err) {
     const ms = Date.now() - started;
@@ -68,7 +76,7 @@ async function post(label, url, body, timeoutMs) {
 
 // Pulls the answer text out of either API's response.
 function textFrom(data) {
-  if (typeof data.output_text === "string") return data.output_text;
+  if (typeof data.output_text === "string") return data.output_text.trim();
   const pieces = [];
   // Interactions API (v1beta): outputs: [{ type: "text", text }]
   for (const o of data.outputs || [])
@@ -83,6 +91,17 @@ function textFrom(data) {
   for (const p of data.candidates?.[0]?.content?.parts || [])
     if (p.text && !p.thought) pieces.push(p.text);
   return pieces.join("").trim();
+}
+
+// A reply that was cut off or blocked is not usable (half a JSON object).
+function unusableReason(data) {
+  const finish = data?.candidates?.[0]?.finishReason;
+  if (finish === "MAX_TOKENS") return "answer was cut off (MAX_TOKENS)";
+  if (finish && !["STOP", "FINISH_REASON_UNSPECIFIED"].includes(finish))
+    return `answer was blocked (${finish})`;
+  if (data?.promptFeedback?.blockReason)
+    return `prompt was blocked (${data.promptFeedback.blockReason})`;
+  return null;
 }
 
 function friendlyError(status, data, timedOut) {
@@ -117,6 +136,11 @@ function friendlyError(status, data, timedOut) {
       "Free AI limit reached for now. Please try again in a minute (or tomorrow).",
       429,
     );
+  if (status === 503)
+    return new AIError(
+      "PaisaFlow AI is very busy right now. Please try again in a minute.",
+      503,
+    );
   return new AIError(
     msg
       ? `Gemini error: ${msg}`
@@ -131,19 +155,23 @@ const isFinal = (status, data) =>
   (status === 400 && /api key/i.test(data?.error?.message || ""));
 
 /*
-  ask({ system, turns, image, maxTokens, timeoutMs })
-    system    – instructions for the model
-    turns     – [{ role: "user" | "model", text }]  (last one must be "user")
-    image     – optional { data: base64, mimeType } attached to the last user turn
-    timeoutMs – time allowed for EACH attempt (up to 3 attempts)
+  ask({ system, turns, image, maxTokens, timeoutMs, deadlineMs, json })
+    system     – instructions for the model
+    turns      – [{ role: "user" | "model", text }]  (last one must be "user")
+    image      – optional { data: base64, mimeType } attached to the last user turn
+    timeoutMs  – time allowed for EACH attempt
+    deadlineMs – time allowed for ALL attempts together (default 45s)
+    json       – true = ask Gemini to reply with pure JSON (no ``` fences, no prose)
   Returns the model's reply text.
 */
 async function ask({
   system,
   turns,
   image,
-  maxTokens = 1024,
-  timeoutMs = 18000,
+  maxTokens = 2048,
+  timeoutMs = 20000,
+  deadlineMs = 45000,
+  json = false,
 }) {
   if (!isEnabled())
     throw new AIError(
@@ -151,6 +179,9 @@ async function ask({
       503,
     );
   const last = turns.length - 1;
+  const endAt = Date.now() + deadlineMs;
+  const timeLeft = () => endAt - Date.now();
+  const attemptMs = () => Math.min(timeoutMs, timeLeft());
 
   const contents = turns.map((t, i) => ({
     role: t.role === "model" ? "model" : "user",
@@ -170,65 +201,74 @@ async function ask({
         contents,
         generationConfig: {
           maxOutputTokens: maxTokens,
+          ...(json ? { responseMimeType: "application/json" } : {}),
           // Less "thinking" = much faster answers on Gemini 3 models.
           ...(isGemini3(m) ? { thinkingConfig: { thinkingLevel: "low" } } : {}),
         },
       },
-      timeoutMs,
+      attemptMs(),
     );
 
   // 1) main model, then 2) backup model
   const models = [...new Set([model(), fallbackModel()])];
   let first = null;
   for (const m of models) {
+    if (timeLeft() < MIN_ATTEMPT_MS) break;
     const r = await generate(m);
     if (r.status >= 200 && r.status < 300) {
+      const bad = unusableReason(r.data);
       const text = textFrom(r.data);
-      if (text) return text;
+      if (text && !bad) return text;
+      console.warn(`[gemini] ${m} unusable reply: ${bad || "empty answer"}`);
     }
     if (isFinal(r.status, r.data)) throw friendlyError(r.status, r.data);
     first = first || r;
   }
 
-  // 3) Interactions API with the main model
-  const input = turns.map((t, i) => ({
-    type: t.role === "model" ? "model_output" : "user_input",
-    content: [
-      ...(i === last && image
-        ? [{ type: "image", data: image.data, mime_type: image.mimeType }]
-        : []),
-      { type: "text", text: t.text },
-    ],
-  }));
-  const second = await post(
-    `${model()} interactions`,
-    `${BASE}/v1beta/interactions`,
-    {
-      model: model(),
-      system_instruction: system,
-      input,
-      generation_config: {
-        max_output_tokens: maxTokens,
-        thinking_level: "low",
+  // 3) Interactions API with the main model (only if there's time left)
+  let second = { status: 0, timedOut: true, data: {} };
+  if (timeLeft() >= MIN_ATTEMPT_MS) {
+    const input = turns.map((t, i) => ({
+      type: t.role === "model" ? "model_output" : "user_input",
+      content: [
+        ...(i === last && image
+          ? [{ type: "image", data: image.data, mime_type: image.mimeType }]
+          : []),
+        { type: "text", text: t.text },
+      ],
+    }));
+    second = await post(
+      `${model()} interactions`,
+      `${BASE}/v1beta/interactions`,
+      {
+        model: model(),
+        system_instruction: system,
+        input,
+        generation_config: {
+          max_output_tokens: maxTokens,
+          thinking_level: "low",
+        },
       },
-    },
-    timeoutMs,
-  );
-  if (second.status >= 200 && second.status < 300) {
-    const text = textFrom(second.data);
-    if (text) return text;
-    throw new AIError(
-      "The AI returned an empty answer. Please try again.",
-      502,
+      attemptMs(),
     );
+    if (second.status >= 200 && second.status < 300) {
+      const text = textFrom(second.data);
+      if (text) return text;
+      throw new AIError(
+        "The AI returned an empty answer. Please try again.",
+        502,
+      );
+    }
+  } else {
+    console.warn("[gemini] no time left for the Interactions API attempt");
   }
+
+  first = first || { status: 0, timedOut: true, data: {} };
   // Busy / overloaded everywhere: say so in plain words.
-  if ([first.status, second.status].some((s) => s === 503)) {
-    throw new AIError(
-      "PaisaFlow AI is very busy right now. Please try again in a minute.",
-      503,
-    );
-  }
+  if ([first.status, second.status].some((s) => s === 503))
+    throw friendlyError(503);
+  if ([first.status, second.status].some((s) => s === 429))
+    throw friendlyError(429);
   if (second.status === 0 && first.status !== 0)
     throw friendlyError(first.status, first.data);
   throw friendlyError(
@@ -240,7 +280,9 @@ async function ask({
 
 // Finds and parses the first JSON object/array in the model's reply.
 function parseJSON(text) {
-  const cleaned = text.replace(/```(?:json)?/gi, "").trim();
+  const cleaned = String(text || "")
+    .replace(/```(?:json)?/gi, "")
+    .trim();
   try {
     return JSON.parse(cleaned);
   } catch {
@@ -253,6 +295,10 @@ function parseJSON(text) {
         /* fall through */
       }
     }
+    console.warn(
+      "[gemini] reply was not valid JSON:",
+      cleaned.slice(0, 300).replace(/\s+/g, " "),
+    );
     throw new AIError("The AI answer couldn't be read. Please try again.", 502);
   }
 }
