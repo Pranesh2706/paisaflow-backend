@@ -1,3 +1,5 @@
+// LEGACY API (table "transactions"). The web app uses /api/finance instead;
+// see server.js. Kept for older app builds.
 const express = require("express");
 const {
   list,

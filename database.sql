@@ -4,7 +4,9 @@ CREATE TABLE users (
     name VARCHAR(100) NOT NULL,
     email VARCHAR(150) UNIQUE NOT NULL,
     password VARCHAR(255) NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    -- Logins issued before this time are rejected (set when the password changes).
+    password_changed_at TIMESTAMPTZ
 );
 
 CREATE TABLE transactions (

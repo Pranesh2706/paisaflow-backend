@@ -1,21 +1,18 @@
 const bcrypt = require("bcryptjs");
-const jwt = require("jsonwebtoken");
 const pool = require("../config/db");
+const { ensureCoreTables } = require("../config/initDb");
+const { createToken } = require("../utils/token");
+const { passwordProblem } = require("../utils/password");
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-function createToken(userId) {
-  return jwt.sign({ id: userId }, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRES_IN || "7d",
-  });
-}
 
 // POST /api/auth/register
 async function register(req, res, next) {
   try {
-    const name = (req.body.name || "").trim();
-    const email = (req.body.email || "").trim().toLowerCase();
-    const password = req.body.password || "";
+    const body = req.body || {}; // Express 5: undefined when no JSON was sent
+    const name = String(body.name || "").trim();
+    const email = String(body.email || "").trim().toLowerCase();
+    const password = typeof body.password === "string" ? body.password : "";
 
     if (!name || name.length > 100) {
       return res
@@ -25,12 +22,10 @@ async function register(req, res, next) {
     if (!EMAIL_RE.test(email) || email.length > 150) {
       return res.status(400).json({ message: "Enter a valid email address." });
     }
-    if (password.length < 8 || password.length > 72) {
-      return res
-        .status(400)
-        .json({ message: "Password must be 8 to 72 characters." });
-    }
+    const problem = passwordProblem(password);
+    if (problem) return res.status(400).json({ message: problem });
 
+    await ensureCoreTables(pool);
     const existing = await pool.query("SELECT id FROM users WHERE email = $1", [
       email,
     ]);
@@ -58,8 +53,9 @@ async function register(req, res, next) {
 // POST /api/auth/login
 async function login(req, res, next) {
   try {
-    const email = (req.body.email || "").trim().toLowerCase();
-    const password = req.body.password || "";
+    const body = req.body || {};
+    const email = String(body.email || "").trim().toLowerCase();
+    const password = typeof body.password === "string" ? body.password : "";
 
     if (!email || !password) {
       return res
@@ -67,6 +63,7 @@ async function login(req, res, next) {
         .json({ message: "Enter your email and password." });
     }
 
+    await ensureCoreTables(pool);
     const { rows } = await pool.query(
       "SELECT id, name, email, password, created_at FROM users WHERE email = $1",
       [email],

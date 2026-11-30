@@ -1,4 +1,5 @@
 const pool = require("../config/db");
+const { monthIST } = require("../utils/time");
 
 const TYPES = ["income", "expense"];
 const PAYMENT_METHODS = [
@@ -93,6 +94,12 @@ function validate(body, partial = false) {
 async function list(req, res, next) {
   try {
     const { type, category, payment_method, from, to, search } = req.query;
+    // "?search=a&search=b" arrives as an array; only plain strings are allowed.
+    for (const v of [type, category, payment_method, from, to, search]) {
+      if (v !== undefined && typeof v !== "string") {
+        return res.status(400).json({ message: "Each filter can only be given once." });
+      }
+    }
     const where = ["user_id = $1"];
     const params = [req.user.id];
     const add = (sql, value) => {
@@ -173,7 +180,7 @@ async function getOne(req, res, next) {
 // POST /api/transactions
 async function create(req, res, next) {
   try {
-    const { errors, data } = validate(req.body);
+    const { errors, data } = validate(req.body || {});
     if (Object.keys(errors).length) {
       return res
         .status(400)
@@ -204,7 +211,7 @@ async function create(req, res, next) {
 // PUT /api/transactions/:id  (send only the fields you want to change)
 async function update(req, res, next) {
   try {
-    const { errors, data } = validate(req.body, true);
+    const { errors, data } = validate(req.body || {}, true);
     if (Object.keys(errors).length) {
       return res
         .status(400)
@@ -250,9 +257,11 @@ async function remove(req, res, next) {
 // GET /api/transactions/summary?month=YYYY-MM
 async function summary(req, res, next) {
   try {
-    const month = req.query.month || new Date().toISOString().slice(0, 7);
-    if (!/^\d{4}-\d{2}$/.test(month)) {
-      return res.status(400).json({ message: "month must be YYYY-MM." });
+    // Default: this month in Indian time (the server runs in UTC).
+    const month = req.query.month || monthIST();
+    // Month must be 01-12 (e.g. "2026-13" used to crash with a 500).
+    if (typeof month !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+      return res.status(400).json({ message: "month must be YYYY-MM (01-12)." });
     }
     const start = `${month}-01`;
 

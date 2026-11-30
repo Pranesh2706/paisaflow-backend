@@ -7,6 +7,7 @@ const transactionRoutes = require("./routes/transactionRoutes");
 const financeRoutes = require("./routes/finance");
 const scanRoutes = require("./routes/scan");
 const aiRoutes = require("./routes/ai");
+const { protect } = require("./middleware/authMiddleware");
 
 const isProd = process.env.NODE_ENV === "production";
 
@@ -77,20 +78,29 @@ app.get("/api/health", async (req, res) => {
 });
 
 app.use("/api/auth", authRoutes);
+
+// LEGACY: the first version of the transactions API (table "transactions").
+// The web app does NOT use it any more; it uses /api/finance/transactions
+// (table "fin_transactions"). Kept only so older app builds keep working.
+// Make new changes in routes/finance.js, not here.
 app.use("/api/transactions", transactionRoutes);
+
+// Every route below uses the same login check (protect), which also rejects
+// tokens from before a password change.
 // Transactions, categories, budgets, goals, recurring, profile, settings.
 // Creates its tables in PostgreSQL automatically on first start.
-app.use("/api/finance", financeRoutes(pool));
+app.use("/api/finance", financeRoutes(pool, { auth: protect }));
 // Bill scanning for the mobile app (reads the photo with OCR on this server).
-app.use("/api/scan", scanRoutes());
+app.use("/api/scan", scanRoutes({ auth: protect }));
 // PaisaFlow AI: insights + chat (needs GEMINI_API_KEY in .env).
-app.use("/api/ai", aiRoutes(pool));
+app.use("/api/ai", aiRoutes(pool, { auth: protect }));
 
 // Unknown routes
 app.use((req, res) => res.status(404).json({ message: "Route not found" }));
 
-// Any unexpected error (bad JSON body included)
-app.use((err, req, res, next) => {
+// Any unexpected error (bad JSON body included).
+// Express needs all 4 parameters to treat this as an error handler.
+app.use((err, req, res, _next) => {
   if (err.type === "entity.parse.failed") {
     return res.status(400).json({ message: "Request body is not valid JSON." });
   }

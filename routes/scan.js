@@ -22,6 +22,9 @@ const os = require("os");
 const { createWorker } = require("tesseract.js");
 const { parseBill } = require("../finance/billParser");
 const { ask, parseJSON, isEnabled } = require("../finance/gemini");
+// Today in India (the server runs in UTC, so an Indian bill from early
+// morning would otherwise look like it's "from tomorrow").
+const { todayIST } = require("../utils/time");
 
 let engData;
 try {
@@ -122,11 +125,6 @@ function toMoney(v) {
   return s ? Number(s) : NaN;
 }
 
-// Today in India (the server runs in UTC, so an Indian bill from early
-// morning would otherwise look like it's "from tomorrow").
-function todayIST() {
-  return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
-}
 
 // Short reason code for logs / the app, based on the AI error status.
 function aiErrorCode(err) {

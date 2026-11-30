@@ -1,7 +1,7 @@
 // PaisaFlow finance API: transactions, categories, budgets, goals,
 // recurring payments, profile, settings, password change and reset.
 //
-// Mount it in your server file (see FINANCE_SETUP.md):
+// Mount it in your server file (server.js does this):
 //   const financeRoutes = require("./routes/finance");
 //   app.use("/api/finance", financeRoutes(pool, { auth: yourAuthMiddleware }));
 
@@ -9,6 +9,9 @@ const express = require("express");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { ensureSchema, seedCategories, DEFAULT_SETTINGS } = require("../finance/schema");
+const { passwordProblem } = require("../utils/password");
+const { createToken } = require("../utils/token");
+const { passwordLimiter } = require("../middleware/rateLimits");
 
 // ---------------------------------------------------------------- validation
 class ValidationError extends Error {
@@ -285,21 +288,34 @@ module.exports = function financeRoutes(pool, options = {}) {
   });
 
   // ---- change password
-  router.put("/password", async (req, res) => {
+  // Same rules as sign-up (8+ characters, max 72 bytes). Logs out every other
+  // device: tokens issued before the change stop working, and this device gets
+  // a fresh token in the reply so it stays logged in.
+  router.put("/password", passwordLimiter, async (req, res) => {
     const col = req.finance.passwordColumn;
     if (!col) return res.status(501).json({ message: "Password column not found in the users table." });
     const { currentPassword, newPassword } = req.body || {};
-    if (!currentPassword) throw new ValidationError("currentPassword", "Enter your current password.");
-    if (typeof newPassword !== "string" || newPassword.length < 6) {
-      throw new ValidationError("newPassword", "New password must be at least 6 characters.");
+    if (typeof currentPassword !== "string" || !currentPassword) {
+      throw new ValidationError("currentPassword", "Enter your current password.");
+    }
+    const problem = passwordProblem(newPassword);
+    if (problem) throw new ValidationError("newPassword", problem);
+    if (newPassword === currentPassword) {
+      throw new ValidationError("newPassword", "New password must be different from the current one.");
     }
     const { rows } = await pool.query(`SELECT ${col} AS hash FROM users WHERE id = $1`, [req.uid]);
     if (!rows[0] || !(await bcrypt.compare(currentPassword, rows[0].hash))) {
       throw new ValidationError("currentPassword", "Current password is incorrect.");
     }
     const hash = await bcrypt.hash(newPassword, 10);
-    await pool.query(`UPDATE users SET ${col} = $1 WHERE id = $2`, [hash, req.uid]);
-    res.json({ message: "Password updated." });
+    // Whole seconds from this server's clock, because a token's "iat" (issued at)
+    // is in whole seconds from the same clock: the new token below is never older.
+    const changedAt = Math.floor(Date.now() / 1000);
+    await pool.query(
+      `UPDATE users SET ${col} = $1, password_changed_at = to_timestamp($3) WHERE id = $2`,
+      [hash, req.uid, changedAt]
+    );
+    res.json({ message: "Password updated.", token: createToken(req.uid) });
   });
 
   // ---- reset all finance data (keeps the login)
