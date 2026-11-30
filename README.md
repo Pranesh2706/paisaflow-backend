@@ -128,8 +128,36 @@ See `.env.example` for every option.
 │   └── ai.js              AI insights and chat
 ├── finance/               Database schema, Gemini client, OCR bill parser
 ├── utils/                 Indian-time dates, password rules, tokens
+├── test/                  Unit and API tests (npm test)
+├── .github/workflows/     Runs the tests on GitHub for every push
 └── ai-check.js            npm run ai-check: tests your Gemini key and model
 ```
+
+## Tests
+
+[![Tests](https://github.com/Pranesh2706/paisaflow-backend/actions/workflows/test.yml/badge.svg)](https://github.com/Pranesh2706/paisaflow-backend/actions/workflows/test.yml)
+
+27 tests: helper functions (Indian-time dates, password rules) plus the real API over HTTP. They cover
+sign-up and login, keeping each user's data private, adding, editing and deleting transactions,
+changing the password (which logs out other devices), rate limits and input validation.
+
+**On GitHub:** they run automatically on every push (`.github/workflows/test.yml`), each time with a fresh, empty database.
+
+**On your computer:** the API tests need a **separate, empty** PostgreSQL database on your machine.
+They never use `DATABASE_URL`, and they refuse to run against a remote database such as Railway, so your real data is safe.
+
+```bash
+createdb paisaflow_test
+TEST_DATABASE_URL=postgres://postgres:yourpassword@localhost:5432/paisaflow_test npm test
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:TEST_DATABASE_URL="postgres://postgres:yourpassword@localhost:5432/paisaflow_test"; npm test
+```
+
+`npm run test:unit` runs only the helper tests (no database needed).
 
 ## Scripts
 
@@ -137,6 +165,8 @@ See `.env.example` for every option.
 |---|---|
 | `npm run dev` | Start with auto-restart (nodemon) |
 | `npm start` | Start for production |
+| `npm test` | All tests (needs `TEST_DATABASE_URL`) |
+| `npm run test:unit` | Helper tests only, no database |
 | `npm run ai-check` | Check that your Gemini key and model work |
 
 ## Author
